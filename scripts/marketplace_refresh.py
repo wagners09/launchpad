@@ -417,11 +417,151 @@ NOT_AN_ORDER_RE = re.compile(
     r"marked as shipped",
     re.I)
 
-def build_row(msg_id, platform, subject, link, extra_html="", shipped=False):
+# ---------------------------------------------------------------------------
+# Buyer name + short item name for order rows
+# ---------------------------------------------------------------------------
+#
+# Pulled from the sale email itself (subject first, then the body), so each
+# order row can show "Buyer · Short item name" under the email subject.
+# Everything here is best-effort: if a value can't be found it's just left
+# off the row - it never stops the refresh.
+
+# Creating ~/launchpad/.dump_orders makes the next run write each order
+# email's decoded text to ~/launchpad/debug_orders/ (never committed), for
+# tuning the patterns below against real mail. Delete the flag file after.
+DUMP_ORDERS_FLAG = REPO_DIR / ".dump_orders"
+DUMP_ORDERS_DIR = REPO_DIR / "debug_orders"
+
+BLOCK_TAG_RE = re.compile(r"<\s*(br|/p|/div|/td|/tr|/li|/h\d|/table|p|div|tr|li|h\d)\b[^>]*>", re.I)
+
+def html_to_lines(body):
+    """Decoded email HTML -> list of non-empty, whitespace-collapsed text lines."""
+    text = re.sub(r"<(style|script|head)\b.*?</\1\s*>", " ", body, flags=re.I | re.S)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = BLOCK_TAG_RE.sub("\n", text)
+    text = unescape(re.sub(r"<[^>]+>", " ", text))
+    text = text.replace("‎", "").replace("​", "").replace("\xa0", " ")
+    lines = []
+    for line in text.splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return lines
+
+def _clean(s):
+    return re.sub(r"\s+", " ", (s or "").replace("‎", "")).strip(" \t-:|,")
+
+# Labels in sale emails that are followed by the buyer's name (same line or next).
+BUYER_LABEL_RE = re.compile(
+    r"^(?:ship(?:ping)? to|shipping address|deliver(?:y)? (?:to|address)|"
+    r"buyer(?:'s)? (?:name|username|user ?id)?|buyer|sold to|purchased by|recipient)"
+    r"\s*[:\-]?\s*(.*)$", re.I)
+
+NOT_A_NAME_RE = re.compile(
+    r"\d{3,}|@\w+\.\w|https?://|address|order|shipping|details|view|contact|"
+    r"message|information|label|united states|^usa?$|tax|total|payment|paid|\$", re.I)
+
+def _looks_like_name(s):
+    s = _clean(s)
+    return 2 <= len(s) <= 40 and not NOT_A_NAME_RE.search(s) and re.search(r"[A-Za-z]", s)
+
+def extract_buyer(platform, subject, lines):
+    # Poshmark: "... just sold to @username on Poshmark!"
+    m = re.search(r"sold to (@[\w.\-]+)", subject, re.I)
+    if m:
+        return m.group(1)
+    # "<name> purchased ..." / "<name> bought ..." / "New order from <name>"
+    m = re.search(r"(?:order from|purchase from)\s+([^\[\]\-#$]+?)(?:\s+[\[\-#$]|$)", subject, re.I)
+    if m and _looks_like_name(m.group(1)):
+        return _clean(m.group(1))
+
+    for i, line in enumerate(lines):
+        m = BUYER_LABEL_RE.match(line)
+        if not m:
+            continue
+        same_line = _clean(m.group(1))
+        if same_line and _looks_like_name(same_line):
+            return same_line
+        if not same_line:
+            for nxt in lines[i + 1:i + 3]:
+                if _looks_like_name(nxt):
+                    return _clean(nxt)
+    return None
+
+# Links whose anchor text is the item title.
+LISTING_LINK_RE = re.compile(
+    r"etsy\.com/(?:[a-z\-]+/)?listing/|ebay\.com/itm/|poshmark\.com/listing/|"
+    r"mercari\.com/(?:us/)?item/|depop\.com/products/|/products/", re.I)
+
+ITEM_SUBJECT_RES = [
+    re.compile(r"^(.+?)\s+just sold to\b", re.I),                       # Poshmark
+    re.compile(r"you made the sale for\s+(.+)$", re.I),                 # eBay
+    re.compile(r"your (?:ebay )?item sold!?\s*[:\-]?\s*(.+)$", re.I),   # eBay
+    re.compile(r"congratulations on your (?:etsy )?sale of\s+(.+)$", re.I),
+    re.compile(r"(?:you sold|sold)[:!]?\s+(.+?)(?:\s+for\s+\$[\d.,]+)?$", re.I),
+]
+
+ITEM_LABEL_RE = re.compile(r"^(?:item(?: name| title)?|product|title)\s*[:\-]\s*(.*)$", re.I)
+
+def extract_item(platform, subject, body, lines):
+    s = re.sub(r"^(?:re|fwd?):\s*", "", subject, flags=re.I).strip()
+    for pattern in ITEM_SUBJECT_RES:
+        m = pattern.search(s)
+        if m and len(_clean(m.group(1))) >= 4:
+            return _clean(m.group(1))
+
+    # Anchor text of a link to the listing itself.
+    for href, inner in HREF_RE.findall(body):
+        if LISTING_LINK_RE.search(href):
+            text = _clean(unescape(re.sub(r"<[^>]+>", " ", inner)))
+            if len(text) >= 8 and not re.search(r"^(view|see|go to|shop)\b", text, re.I):
+                return text
+
+    for i, line in enumerate(lines):
+        m = ITEM_LABEL_RE.match(line)
+        if m:
+            val = _clean(m.group(1)) or (lines[i + 1] if i + 1 < len(lines) else "")
+            if len(_clean(val)) >= 4:
+                return _clean(val)
+    return None
+
+# Filler that adds length but not meaning in a one-glance label.
+ITEM_FILLER_RE = re.compile(
+    r"\b(?:free shipping|brand new|new with tags|nwt|nwot|nib|euc|guc|vguc|"
+    r"pre-?owned|used|authentic|rare|htf|l@@k|look|fast ship(?:ping)?)\b", re.I)
+
+def abbreviate_item(title, max_len=34):
+    """Short, readable version of a listing title for the order row."""
+    if not title:
+        return None
+    t = re.sub(r"\s*[\[(][^\])]*[\])]\s*", " ", title)    # drop (..) and [..] asides
+    t = ITEM_FILLER_RE.sub(" ", t)
+    t = _clean(re.sub(r"\s+", " ", t)) or _clean(title)
+    if len(t) <= max_len:
+        return t
+    cut = t[:max_len].rsplit(" ", 1)[0].rstrip(" ,-&/:;")
+    return (cut or t[:max_len]) + "…"
+
+def maybe_dump_order(msg_id, platform, subject, lines):
+    if not DUMP_ORDERS_FLAG.exists():
+        return
+    try:
+        DUMP_ORDERS_DIR.mkdir(exist_ok=True)
+        safe = re.sub(r"[^\w\-]", "_", f"{platform}_{msg_id}")
+        (DUMP_ORDERS_DIR / f"{safe}.txt").write_text(subject + "\n\n" + "\n".join(lines))
+    except OSError:
+        pass
+
+
+def build_row(msg_id, platform, subject, link, extra_html="", shipped=False,
+              buyer=None, item=None, item_full=None):
     """
     shipped=True is used for Orders to Ship rows: instead of the generic
     dismiss box they get a "Shipped" checkbox, handled by the
     MKT_SHIPPED_UI block (see build_shipped_ui()).
+
+    buyer / item (order rows only) add a second line under the subject:
+    "Buyer · Short item name", with the full item title as a hover tooltip.
     """
     href = esc(link) if link else "#"
     if shipped:
@@ -431,10 +571,20 @@ def build_row(msg_id, platform, subject, link, extra_html="", shipped=False):
     else:
         checkbox = (f'<label class="mkt-checkbox"><input type="checkbox" class="mkt-dismiss" '
                     f'data-id="{esc(msg_id)}"></label>')
+    subject_html = f'<a class="mkt-subject" href="{href}" target="_blank" rel="noopener">{esc(subject)}</a>'
+    if buyer or item:
+        parts = []
+        if buyer:
+            parts.append(f'<span class="mkt-buyer">{esc(buyer)}</span>')
+        if item:
+            parts.append(f'<span class="mkt-item" title="{esc(item_full or item)}">{esc(item)}</span>')
+        meta = '<span class="mkt-sep"> · </span>'.join(parts)
+        subject_html = (f'<div class="mkt-main">{subject_html}'
+                        f'<div class="mkt-meta">{meta}</div></div>')
     return f'''<div class="mkt-row" data-mkt-id="{esc(msg_id)}">
   {checkbox}
   <span class="mkt-platform">{esc(platform)}</span>
-  <a class="mkt-subject" href="{href}" target="_blank" rel="noopener">{esc(subject)}</a>
+  {subject_html}
   {extra_html}
 </div>'''
 
@@ -470,6 +620,10 @@ def build_shipped_ui():
     return """<style id="mkt-shipped-styles">
   .mkt-ship-check{gap:5px;font-size:11px;color:var(--muted);cursor:pointer;user-select:none;}
   .mkt-ship-check span{white-space:nowrap;}
+  .mkt-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+  .mkt-main .mkt-subject{flex:none;}
+  .mkt-meta{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .mkt-meta .mkt-buyer{font-weight:600;}
 </style>
 <script>
 (function() {
@@ -601,6 +755,7 @@ SHOPIFY_ORDERS_QUERY = """
         sourceName
         app { name }
         totalPriceSet { shopMoney { amount currencyCode } }
+        __BUYER_FIELDS__
         lineItems(first: 5) { edges { node { title quantity } } }
       }
     }
@@ -628,22 +783,33 @@ def fetch_shopify_unfulfilled_orders():
     if not token:
         return None
 
-    req = urllib.request.Request(
-        f"https://{SHOPIFY_STORE_DOMAIN}/admin/api/{SHOPIFY_API_VERSION}/graphql.json",
-        data=json.dumps({"query": SHOPIFY_ORDERS_QUERY}).encode("utf-8"),
-        headers={"X-Shopify-Access-Token": token,
-                 "Content-Type": "application/json",
-                 "Accept": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        print(f"  Shopify API error {e.code}: {e.read().decode('utf-8', 'replace')[:500]}",
-              file=sys.stderr)
+    def run_query(buyer_fields):
+        query = SHOPIFY_ORDERS_QUERY.replace("__BUYER_FIELDS__", buyer_fields)
+        req = urllib.request.Request(
+            f"https://{SHOPIFY_STORE_DOMAIN}/admin/api/{SHOPIFY_API_VERSION}/graphql.json",
+            data=json.dumps({"query": query}).encode("utf-8"),
+            headers={"X-Shopify-Access-Token": token,
+                     "Content-Type": "application/json",
+                     "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            print(f"  Shopify API error {e.code}: {e.read().decode('utf-8', 'replace')[:500]}",
+                  file=sys.stderr)
+        except urllib.error.URLError as e:
+            print(f"  Shopify API request failed: {e}", file=sys.stderr)
         return None
-    except urllib.error.URLError as e:
-        print(f"  Shopify API request failed: {e}", file=sys.stderr)
+
+    # Buyer name needs customer/address access on the app; if Shopify refuses
+    # those fields, fall back to the query without them (rows just show the item).
+    data = run_query("shippingAddress { name } customer { displayName }")
+    if data is not None and data.get("errors"):
+        print("  (Shopify buyer names unavailable - app lacks access; showing items only)",
+              file=sys.stderr)
+        data = run_query("")
+    if data is None:
         return None
 
     if data.get("errors"):
@@ -672,7 +838,14 @@ def fetch_shopify_unfulfilled_orders():
         amount = money.get("amount", "?")
         subject = f"{node.get('name', '?')} \u2014 {', '.join(items) or '(no items)'} \u2014 ${amount}"
         link = f"https://admin.shopify.com/store/{shop_slug}/orders/{order_id}"
-        rows.append(build_row(f"shopify-{order_id}", "Shopify", subject, link, shipped=True))
+        buyer = (((node.get("shippingAddress") or {}).get("name")) or
+                 ((node.get("customer") or {}).get("displayName")) or None)
+        first_title = items[0] if items else None
+        short = abbreviate_item(first_title)
+        if short and len(items) > 1:
+            short += f" +{len(items) - 1}"
+        rows.append(build_row(f"shopify-{order_id}", "Shopify", subject, link, shipped=True,
+                              buyer=buyer, item=short, item_full=", ".join(items) or None))
 
     print(f"  Shopify: {len(rows)} paid/unfulfilled order(s)"
           + (f" (skipped {skipped} synced from eBay/other marketplaces)" if skipped else ""))
@@ -745,8 +918,11 @@ def load_nifty_mercari_rows(path=None, max_days=NIFTY_MERCARI_MAX_DAYS):
         sold_local = sold.astimezone()
         extra = (f'<span class="mkt-countdown">Sold {sold_local.strftime("%b")} '
                  f'{sold_local.day}</span>')
+        title = sale.get("title") or None
         rows.append(build_row(f"nifty-{sale['item_id']}", "Mercari", subject,
-                              MERCARI_SELLER_URL, extra, shipped=True))
+                              MERCARI_SELLER_URL, extra, shipped=True,
+                              buyer=sale.get("buyer") or None,
+                              item=abbreviate_item(title), item_full=title))
     print(f"  Mercari (Nifty): {len(rows)} sale(s) in the last {max_days} days")
     return rows
 
@@ -827,7 +1003,18 @@ def main():
                 if NOT_AN_ORDER_RE.search(msg["subject"]):
                     print("     (skipped - not an order to ship)")
                     continue
-                order_rows.append(build_row(msg["id"], platform, msg["subject"], link, shipped=True))
+                lines = html_to_lines(body)
+                maybe_dump_order(msg["id"], platform, msg["subject"], lines)
+                try:
+                    buyer = extract_buyer(platform, msg["subject"], lines)
+                    item_full = extract_item(platform, msg["subject"], body, lines)
+                except Exception as e:  # never let a parsing hiccup stop the refresh
+                    print(f"     (buyer/item parse error: {e})", file=sys.stderr)
+                    buyer, item_full = None, None
+                print(f"     buyer={buyer!r} item={item_full!r}")
+                order_rows.append(build_row(msg["id"], platform, msg["subject"], link, shipped=True,
+                                            buyer=buyer, item=abbreviate_item(item_full),
+                                            item_full=item_full))
             elif kind == "messages":
                 thread_key = compute_thread_key(platform, msg["subject"], link)
                 message_candidates.append(
