@@ -481,12 +481,19 @@ def extract_buyer(platform, subject, lines):
             continue
         same_line = _clean(m.group(1))
         if same_line and _looks_like_name(same_line):
-            return same_line
+            return _tidy_name(same_line)
         if not same_line:
             for nxt in lines[i + 1:i + 3]:
                 if _looks_like_name(nxt):
-                    return _clean(nxt)
+                    return _tidy_name(nxt)
     return None
+
+def _tidy_name(name):
+    """'CHRIS ROCKWELL' -> 'Chris Rockwell' (usernames are left alone)."""
+    name = _clean(name)
+    if name.isupper() and " " in name:
+        name = name.title()
+    return name
 
 # Links whose anchor text is the item title.
 LISTING_LINK_RE = re.compile(
@@ -516,6 +523,17 @@ def extract_item(platform, subject, body, lines):
             text = _clean(unescape(re.sub(r"<[^>]+>", " ", inner)))
             if len(text) >= 8 and not re.search(r"^(view|see|go to|shop)\b", text, re.I):
                 return text
+
+    # Etsy-style item blocks: the title sits just above "Quantity: 1" (or
+    # "Transaction ID"), sometimes with variation lines like "Size: M" between.
+    for i, line in enumerate(lines):
+        if re.match(r"^(?:quantity|qty|transaction id)\b", line, re.I):
+            for prev in reversed(lines[max(0, i - 4):i]):
+                if re.match(r"^[\w ]{1,25}:\s", prev) or prev.startswith("$"):
+                    continue  # variation / price line, keep looking up
+                if len(prev) >= 8 and not re.search(r"order|shipping|^\$|^price", prev, re.I):
+                    return _clean(prev)
+                break
 
     for i, line in enumerate(lines):
         m = ITEM_LABEL_RE.match(line)
