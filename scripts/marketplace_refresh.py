@@ -946,6 +946,49 @@ def load_nifty_mercari_rows(path=None, max_days=NIFTY_MERCARI_MAX_DAYS):
 
 
 # ---------------------------------------------------------------------------
+# Facebook Marketplace orders (hand-kept list, not Mail)
+# ---------------------------------------------------------------------------
+#
+# Orders listed in facebook_orders.json go at the top of the orders card.
+# Each one stays until it is removed from the file or is more than
+# FACEBOOK_MAX_DAYS past its ship-by date (or sale date, if it has none).
+# Dates are YYYY-MM-DD. The file is git-ignored, but whatever is shown on the
+# page is public, so "buyer" is optional and best left out.
+
+FACEBOOK_ORDERS_FILE = REPO_DIR / "facebook_orders.json"
+FACEBOOK_MAX_DAYS = 14
+FACEBOOK_SELLER_URL = "https://www.facebook.com/marketplace/you/selling"
+
+
+def load_facebook_rows(path=None, today=None):
+    """Order rows for the Facebook Marketplace sales in facebook_orders.json."""
+    path = Path(path or FACEBOOK_ORDERS_FILE)
+    if not path.exists():
+        return []
+    today = today or datetime.now().date()
+    rows = []
+    try:
+        for order in json.loads(path.read_text(encoding="utf-8")).get("orders") or []:
+            ship_by = order.get("ship_by")
+            last = datetime.strptime(ship_by or order["sold_at"], "%Y-%m-%d").date()
+            if today > last + timedelta(days=FACEBOOK_MAX_DAYS):
+                continue
+            title = order["title"]
+            subject = f"Facebook sale: {title} \u2014 ${float(order['price']):.2f}"
+            if ship_by:
+                subject += f" \u2014 Ship by {last.strftime('%b')} {last.day}"
+            rows.append(build_row(f"facebook-{order['order_id']}", "Facebook", subject,
+                                  FACEBOOK_SELLER_URL, shipped=True,
+                                  buyer=order.get("buyer") or None,
+                                  item=order.get("item") or abbreviate_item(title),
+                                  item_full=title))
+    except Exception as e:  # a typo in the file must never stop the refresh
+        print(f"  (Facebook orders: problem in {path.name}: {e})", file=sys.stderr)
+    print(f"  Facebook: {len(rows)} order(s)")
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1078,6 +1121,9 @@ def main():
 
     print("--- Reading Mercari sales (Nifty snapshot) ---")
     order_rows.extend(load_nifty_mercari_rows())
+
+    print("--- Reading Facebook orders (facebook_orders.json) ---")
+    order_rows = load_facebook_rows() + order_rows
 
     if args.dry_run:
         print(f"\n{len(order_rows)} order row(s) would get a 'Shipped' checkbox.")
