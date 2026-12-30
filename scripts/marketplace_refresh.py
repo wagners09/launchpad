@@ -954,6 +954,10 @@ def load_nifty_mercari_rows(path=None, max_days=NIFTY_MERCARI_MAX_DAYS):
 # FACEBOOK_MAX_DAYS past its ship-by date (or sale date, if it has none).
 # Dates are YYYY-MM-DD. The file is git-ignored, but whatever is shown on the
 # page is public, so "buyer" is optional and best left out.
+#
+# Other hand-added orders, such as replacements, can go in the same file with
+# "platform", "label" (replaces "Facebook sale"), "url" and "row_id" (a unique
+# id, so a replacement doesn't share the original order's Shipped tick).
 
 FACEBOOK_ORDERS_FILE = REPO_DIR / "facebook_orders.json"
 FACEBOOK_MAX_DAYS = 14
@@ -974,11 +978,14 @@ def load_facebook_rows(path=None, today=None):
             if today > last + timedelta(days=FACEBOOK_MAX_DAYS):
                 continue
             title = order["title"]
-            subject = f"Facebook sale: {title} \u2014 ${float(order['price']):.2f}"
+            platform = order.get("platform") or "Facebook"
+            label = order.get("label") or f"{platform} sale"
+            subject = f"{label}: {title} \u2014 ${float(order['price']):.2f}"
             if ship_by:
                 subject += f" \u2014 Ship by {last.strftime('%b')} {last.day}"
-            rows.append(build_row(f"facebook-{order['order_id']}", "Facebook", subject,
-                                  FACEBOOK_SELLER_URL, shipped=True,
+            row_id = order.get("row_id") or f"facebook-{order['order_id']}"
+            rows.append(build_row(row_id, platform, subject,
+                                  order.get("url") or FACEBOOK_SELLER_URL, shipped=True,
                                   buyer=order.get("buyer") or None,
                                   item=order.get("item") or abbreviate_item(title),
                                   item_full=title))
